@@ -36,7 +36,10 @@ import {
   handleTemplateWebhookChange,
   isTemplateWebhookField,
 } from '@/lib/whatsapp/template-webhook'
-import { applyMessageStatus } from '@/lib/whatsapp/message-status-sync'
+import {
+  applyMessageStatus,
+  applyPendingMessageStatuses,
+} from '@/lib/whatsapp/message-status-sync'
 
 // The `after()` callback in POST runs within this route's max duration.
 // Inbound processing can fan out to per-media Meta verification calls, so
@@ -128,6 +131,23 @@ interface MetaError {
   href?: string
 }
 
+/**
+ * A message the business sent from the WhatsApp Business app itself, on a
+ * number that runs the app and the Cloud API side by side ("coexistence").
+ * Same shape as an inbound message, except that `from` is OUR number and
+ * the customer is in `to`.
+ */
+interface WhatsAppMessageEcho extends WhatsAppMessage {
+  to?: string
+  to_user_id?: string
+}
+
+/**
+ * Echo types that act on an earlier message instead of being one. They are
+ * skipped, so they don't land in the thread as "[Unsupported message type]".
+ */
+const SKIPPED_ECHO_TYPES = new Set(['reaction', 'edit', 'revoke'])
+
 interface WhatsAppWebhookEntry {
   id: string
   changes: Array<{
@@ -145,6 +165,8 @@ interface WhatsAppWebhookEntry {
         parent_user_id?: string
       }>
       messages?: WhatsAppMessage[]
+      /** Only on `field: 'smb_message_echoes'`. */
+      message_echoes?: WhatsAppMessageEcho[]
       statuses?: Array<{
         id: string
         status: string
@@ -297,10 +319,11 @@ export async function POST(request: Request) {
   return NextResponse.json({ status: 'received' }, { status: 200 })
 }
 
-async function resolveAccountForPhoneNumber(
+async function resolveConfigForPhoneNumber(
   phoneNumberId: string | undefined,
   signer: WebhookSigner
-): Promise<string | null> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any | null> {
   if (!phoneNumberId) return null
   const { data, error } = await supabaseAdmin()
     .from('whatsapp_config')
@@ -308,18 +331,26 @@ async function resolveAccountForPhoneNumber(
     .eq('phone_number_id', phoneNumberId)
 
   if (error) {
-    console.error('Error resolving account for status update:', phoneNumberId, error)
+    console.error('Error resolving account for webhook event:', phoneNumberId, error)
     return null
   }
   if (!data || data.length !== 1) {
     console.error(
-      `Status update for phone_number_id ${phoneNumberId} matched ${data?.length ?? 0} configs; statuses skipped`
+      `Webhook event for phone_number_id ${phoneNumberId} matched ${data?.length ?? 0} configs; skipped`
     )
     return null
   }
   const config = data[0]
   if (!(await isSignedByAccountApp(supabaseAdmin(), config, signer))) return null
-  return config.account_id
+  return config
+}
+
+async function resolveAccountForPhoneNumber(
+  phoneNumberId: string | undefined,
+  signer: WebhookSigner
+): Promise<string | null> {
+  const config = await resolveConfigForPhoneNumber(phoneNumberId, signer)
+  return config?.account_id ?? null
 }
 
 function metaTimestampToIso(timestamp: string): string | null {
@@ -364,6 +395,28 @@ async function processWebhook(
         for (const status of value.statuses) {
           await handleStatusUpdate(status, statusAccountId)
         }
+      }
+
+      // Handle messages sent from the WhatsApp Business app (coexistence)
+      if (change.field === 'smb_message_echoes') {
+        const echoes = value.message_echoes ?? []
+        if (echoes.length === 0) continue
+        const echoConfig = await resolveConfigForPhoneNumber(
+          value.metadata?.phone_number_id,
+          signer
+        )
+        if (!echoConfig) continue
+        const echoAccessToken = decrypt(echoConfig.access_token)
+        for (const echo of echoes) {
+          await processMessageEcho(
+            echo,
+            echoConfig.account_id,
+            echoConfig.user_id,
+            echoAccessToken,
+            echoConfig.mirror_inbound_media !== false
+          )
+        }
+        continue
       }
 
       // Handle incoming messages
@@ -605,6 +658,140 @@ async function handleReaction(
   }
 }
 
+const ALLOWED_CONTENT_TYPES = new Set([
+  'text', 'image', 'document', 'audio', 'video',
+  'location', 'template', 'interactive',
+])
+
+function toContentType(type: string): string {
+  if (ALLOWED_CONTENT_TYPES.has(type)) return type
+  if (type === 'sticker') return 'image' // stickers are images
+  if (type === 'button') return 'interactive' // template quick-reply tap (issue #478)
+  return 'text' // reaction, unknown → text fallback
+}
+
+/**
+ * Store a message the business sent from the WhatsApp Business app, so the
+ * thread shows both sides of the conversation.
+ *
+ * Mirrors what `sendMessageToConversation` does after an agent sends from
+ * the inbox (agent row, conversation summary, active flow paused). It must
+ * NOT run any of the inbound fan-out — unread count, automations, flows, AI
+ * reply — or our own message would be answered as if a customer wrote it.
+ */
+async function processMessageEcho(
+  echo: WhatsAppMessageEcho,
+  accountId: string,
+  configOwnerUserId: string,
+  accessToken: string,
+  mirrorMedia: boolean
+) {
+  if (SKIPPED_ECHO_TYPES.has(echo.type)) {
+    console.info(`[webhook] ${echo.type} echo skipped:`, echo.id)
+    return
+  }
+
+  // The customer is the recipient here; `from` is our own number.
+  const identity = resolveInboundIdentity(
+    { from: echo.to, from_user_id: echo.to_user_id },
+    undefined
+  )
+  if (!hasUsableIdentity(identity)) {
+    console.error('[webhook] message echo without a recipient; skipping:', echo.id)
+    return
+  }
+
+  const contactOutcome = await findOrCreateContact(
+    accountId,
+    configOwnerUserId,
+    identity
+  )
+  if (!contactOutcome) return
+  const contactId = contactOutcome.contact.id
+
+  const convResult = await findOrCreateConversation(
+    accountId,
+    configOwnerUserId,
+    contactId
+  )
+  if (!convResult) return
+  const conversationId = convResult.conversation.id
+
+  if (convResult.created) {
+    await dispatchWebhookEvent(supabaseAdmin(), accountId, 'conversation.created', {
+      conversation_id: conversationId,
+      contact_id: contactId,
+    })
+  }
+
+  const content = await parseMessageContent(
+    echo,
+    accessToken,
+    mirrorMedia ? { accountId } : null
+  )
+  const sentAt = new Date(Number(echo.timestamp) * 1000).toISOString()
+
+  // Same idempotency boundary as inbound: a replayed delivery is a no-op.
+  const { data: insertedRows, error: msgError } = await supabaseAdmin()
+    .from('messages')
+    .upsert(
+      {
+        conversation_id: conversationId,
+        sender_type: 'agent',
+        content_type: toContentType(echo.type),
+        content_text: content.contentText,
+        media_url: content.mediaUrl,
+        media_type: content.mediaType,
+        message_id: echo.id,
+        status: 'sent',
+        created_at: sentAt,
+        reply_to_message_id: echo.context?.id
+          ? await lookupInternalIdByMetaId(echo.context.id, conversationId)
+          : null,
+      },
+      { onConflict: 'conversation_id,message_id', ignoreDuplicates: true }
+    )
+    .select('id')
+
+  if (msgError) {
+    console.error('Error inserting message echo:', msgError)
+    return
+  }
+  if (!insertedRows || insertedRows.length === 0) return
+
+  // A delivery/read status can overtake the echo; pick up any that did.
+  await applyPendingMessageStatuses(supabaseAdmin(), accountId, echo.id)
+
+  const now = new Date().toISOString()
+  const { error: convError } = await supabaseAdmin()
+    .from('conversations')
+    .update({
+      last_message_text: content.contentText || `[${echo.type}]`,
+      last_message_at: now,
+      updated_at: now,
+    })
+    .eq('id', conversationId)
+    .eq('account_id', accountId)
+  if (convError) {
+    console.error('Error updating conversation from echo:', convError)
+  }
+
+  // A human answered from the phone, so an active flow must yield.
+  const { error: pauseError } = await supabaseAdmin()
+    .from('flow_runs')
+    .update({
+      status: 'paused_by_agent',
+      ended_at: now,
+      end_reason: 'agent_replied',
+    })
+    .eq('account_id', accountId)
+    .eq('contact_id', contactId)
+    .eq('status', 'active')
+  if (pauseError) {
+    console.error('[flows] pause-on-echo failed:', pauseError.message)
+  }
+}
+
 async function processMessage(
   message: WhatsAppMessage,
   contact: WaContactPayload | undefined,
@@ -723,17 +910,7 @@ async function processMessage(
   //   text, image, document, audio, video, location, template, interactive
   // Map incoming WhatsApp types that aren't in that list to the closest
   // allowed value so the INSERT doesn't fail with a constraint error.
-  const ALLOWED_CONTENT_TYPES = new Set([
-    'text', 'image', 'document', 'audio', 'video',
-    'location', 'template', 'interactive',
-  ])
-  const contentType = ALLOWED_CONTENT_TYPES.has(message.type)
-    ? message.type
-    : message.type === 'sticker'
-      ? 'image'         // stickers are images
-      : message.type === 'button'
-        ? 'interactive' // template quick-reply tap (issue #478)
-        : 'text'        // reaction, unknown → text fallback
+  const contentType = toContentType(message.type)
 
   const receivedAt = new Date(parseInt(message.timestamp) * 1000).toISOString()
 
